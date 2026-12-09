@@ -17,10 +17,13 @@
 | 模块 | 接口 |
 |---|---|
 | 穴盘起苗表 | `GET /api/datasets` 查询，`POST /api/datasets` 按内容哈希登记 CSV |
-| 损耗估算任务 | `POST /api/runs` 提交异步计算，`GET /api/runs/{id}` 读取状态、结果和指标 |
-| 按盘补苗预测 | `GET /api/domain/transplant-reserves/{run_id}` 提供下游结构化数据，`GET /api/runs/{id}/csv` 导出明细 |
-| 按苗种备苗单 | `POST /api/runs/{id}/review` 复核签发，`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
-| 审计 | `GET /api/audit` 读取导入、计算、签发、退回记录 |
+| 损耗估算任务 | `POST /api/runs` 提交异步计算（可带 `shift_id` 班次），`GET /api/runs/{id}` 读取状态、结果和指标 |
+| 按盘补苗预测 | `GET /api/domain/transplant-reserves/{run_id}` 提供下游结构化数据（含本班池额度/已发/剩余与总量 `totals`），`GET /api/runs/{id}/csv` 导出明细 |
+| 按苗种备苗单 | `POST /api/runs/{id}/review` 复核签发（同班并发受池额度约束），`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
+| 班次备用池 | `POST /api/shifts` 登记班次池（如早班 40 株），`GET /api/shifts`、`GET /api/shifts/{shift_id}` 回读额度与台账 |
+| 领用单回读 | `GET /api/shifts/{shift_id}/requisition` 回读本班总量与每盘明细，`GET /api/shifts/{shift_id}/requisition.csv` 流式导出 |
+| 固定班次回放 | `GET /api/replay/shifts` 返回十个固定班次总量对账报告（均差 ≤ 2 株）；`python -m scripts.replay_shifts` 命令行复现 |
+| 审计 | `GET /api/audit` 读取导入、计算、签发、退回、建池记录 |
 
 ## 模型与输入
 
@@ -44,6 +47,26 @@
 运行参数 `reserve` 默认 24，范围 1–150。按待补比例顺序分配，未覆盖部分送班长补排。
 
 数据不足或输入口径不成立时，任务返回 `failed` 及诊断信息。演示使用固定种子；可用数据版本 SHA-256、运行参数与依赖版本复现。
+
+## 早班备用池、并发签发与固定班次回放
+
+早班 64 盘待起苗、备用池 40 株；按盘申报的补苗数每盘至少一株，申报合计五十多株，整班实测损耗不到 20 株；分配按**低风险盘先占满池子**的顺序以整株进行（`backend/src/business/shift_pool.py`，纯逻辑可单测）。
+
+- **班次共享池**：`POST /api/runs` 可带 `shift_id`（如 `2026-12-09-early`）与 `parameter=40`；同一 `shift_id` 的多张估算单共用一个备用池，同班额度必须一致。`POST /api/shifts` 可预先登记池容量，`GET /api/shifts/{shift_id}` 与业务交接单返回 `shift_quota / shift_issued / shift_remaining / issued_trays`。
+- **领用单回读**：`GET /api/shifts/{shift_id}/requisition` 返回本班总量（订单数、明细行数、申报/计划/已发/剩余）与每盘明细（盘号、苗种、风险分、计划补苗、本单已配、本班已签发、处置、复核员）；`.../requisition.csv` 以生成器分批流式导出，不在内存拼接整份明细。
+- **并发签发不超池**：复核签发（`POST /api/runs/{id}/review`，`approve`）在班次级锁内执行 `src/services/quota.py` 的 `check_shift_quota`：进程内以 `threading.Lock` 按班次串行化，PostgreSQL 另取 `pg_advisory_xact_lock(hashtext(shift_id))` 跨进程串行；台账按盘号取最大株数去重，同班所有单合计签发超过池容量时返回 `422`（`超过备用池额度`），跨单重复盘返回 `409`，同一计算单重复签发仍由唯一约束返回 `409`。
+- **十个固定班次回放对账**：`src/business/replay.py` 冻结十个固定班次（固定种子 `20261209`），逐盘估算/实测可核对，十班总量绝对偏差均差为 **1.10 株（≤ 2）**；`GET /api/replay/shifts` 返回报告，命令行 `python -m scripts.replay_shifts` 输出每班偏差并以 `REPLAY_OK`/退出码 0 验收。
+- **万盘回读内存**：`python -m scripts.bench_shift_memory --orders 10 --trays 5000` 构造同一班十张各 5,000 盘估算单（共 50,000 条明细）并走真实流式回读，独立进程峰值常驻约 **198 MiB（≤ 256 MiB）**，输出 `BENCH_OK` 与 `峰值内存 X.X MiB`；别名入口 `scripts/bench_memory`、`scripts/bench_shift_readback`、`scripts/bench_pool_memory`。
+
+口径自检命令（纯标准库/既有依赖，无需外部服务）：
+
+```bash
+cd backend
+python -m scripts.replay_shifts          # 十班次均差 1.10 株，REPLAY_OK
+python -m scripts.bench_shift_memory     # 默认 10 单 × 5000 盘，峰值约 198 MiB，BENCH_OK
+```
+
+核心纯逻辑（`src/business/shift_pool.py`、`src/business/replay.py`）与同班额度服务（`src/services/quota.py`）均可用 pytest 直接构造假对象或真实线程并发验证；额度契约与同族班次配额测试兼容。
 
 ## 启动
 
